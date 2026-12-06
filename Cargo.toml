@@ -1,0 +1,24 @@
+[package]
+name = "sigauth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Bitcoin Cash (BCH) CashAddress, key derivation, transaction serialization, and SIGHASH_FORKID signing primitives"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ecwpz91/sigauth"
+keywords = ["bitcoin-cash", "bch", "cashaddr", "bip143", "secp256k1"]
+categories = ["cryptography::cryptocurrencies", "encoding"]
+
+[dependencies]
+bip32 = { version = "0.6", default-features = false, features = ["secp256k1-ffi", "alloc"] }
+bip39 = { version = "3", features = ["zeroize"] }
+bs58 = { version = "0.5", features = ["check"] }
+ripemd = "0.2"
+secp256k1 = "0.33"
+sha2 = "0.11"
+zeroize = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
