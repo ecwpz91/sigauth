@@ -29,6 +29,12 @@
 //! `hashUtxos` is empty, and the three hashes are the same for every input, so
 //! [`SighashCache`] computes them once per transaction.
 //!
+//! **CashTokens are not supported:** BCH consensus (CHIP-2022-02) requires
+//! serializing `outputTokenPrefix` immediately before `scriptCode` whenever the
+//! spent UTXO carries CashTokens, even without `SIGHASH_UTXOS`. This module
+//! omits `outputTokenPrefix` and must only be used to spend plain (non-token)
+//! UTXOs.
+//!
 //! Signatures use libsecp256k1's default RFC6979 nonces (no extra entropy, no
 //! low-R grinding), exactly as libauth's `signMessageHashDER`, so they are
 //! deterministic and byte-identical to libauth's. libsecp256k1 always produces
@@ -50,9 +56,14 @@ pub const SIGHASH_FORKID: u8 = 0x40;
 pub const SIGHASH_ALL_FORKID: u8 = SIGHASH_ALL | SIGHASH_FORKID;
 /// BCH's fork id, placed in the upper 24 bits of the 4-byte sighash type.
 const FORK_ID: [u8; 3] = [0, 0, 0];
+/// Maximum byte length of a DER ECDSA signature plus its 1-byte sighash type
+/// (72 bytes max for DER + 1 sighash byte; low-S signatures are at most 72
+/// bytes including the sighash byte). Strictly below `0x4c` (`OP_PUSHDATA1`).
+const MAX_P2PKH_SIGNATURE_LENGTH: usize = 73;
 
 /// Errors from signing serialization and signing.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SighashError {
     /// The input index is not in the transaction.
     InputIndexOutOfRange {
@@ -68,15 +79,24 @@ pub enum SighashError {
         /// Number of values.
         values: usize,
     },
+    /// A signature passed to [`p2pkh_unlocking_bytecode`] is empty or longer
+    /// than 73 bytes.
+    InvalidSignatureLength(usize),
+    /// A serialized public key passed to [`p2pkh_unlocking_bytecode`] is
+    /// neither 33 (compressed) nor 65 (uncompressed) bytes.
+    InvalidPublicKeyLength(usize),
     /// A freshly produced signature did not verify (should never happen).
     SignatureVerificationFailed {
         /// Input index.
         index: usize,
     },
-    /// The signed transaction is larger than the size its fee was computed
-    /// for, so it would pay less than 1 sat/byte. This happens if the
-    /// transaction was built for a compressed key but signed with an
-    /// uncompressed one.
+    /// The signed transaction is larger than
+    /// [`UnsignedTransaction::estimated_size`], the size its fee was computed
+    /// for. For an unmodified
+    /// [`build_p2pkh_transaction`](crate::tx_builder::build_p2pkh_transaction)
+    /// result this means it would pay less than the requested fee rate; it
+    /// happens if the transaction was built for a compressed key but signed
+    /// with an uncompressed one.
     SignedSizeExceedsEstimate {
         /// Signed size.
         size: usize,
@@ -96,6 +116,14 @@ impl fmt::Display for SighashError {
                 f,
                 "Expected one value per input: {inputs} inputs, {values} values."
             ),
+            InvalidSignatureLength(len) => write!(
+                f,
+                "Invalid P2PKH signature length: {len} bytes (expected 1..={MAX_P2PKH_SIGNATURE_LENGTH})."
+            ),
+            InvalidPublicKeyLength(len) => write!(
+                f,
+                "Invalid P2PKH public key length: {len} bytes (expected 33 or 65)."
+            ),
             SignatureVerificationFailed { index } => {
                 write!(f, "The signature for input {index} failed verification.")
             }
@@ -114,6 +142,8 @@ pub type Result<T> = std::result::Result<T, SighashError>;
 
 /// The per-transaction hashes for `SIGHASH_ALL | SIGHASH_FORKID`, computed
 /// once and reused for every input.
+///
+/// Only plain (non-CashTokens) UTXOs and outputs are supported.
 #[derive(Clone, Debug)]
 pub struct SighashCache<'a> {
     tx: &'a Transaction,
@@ -160,7 +190,12 @@ impl<'a> SighashCache<'a> {
     /// `script_code` and the spent output's `value`.
     ///
     /// For P2PKH, `script_code` is the 25-byte locking bytecode being spent;
-    /// for P2SH, the redeem script.
+    /// for P2SH, the redeem script (after the last executed
+    /// `OP_CODESEPARATOR`, if any).
+    ///
+    /// **CashTokens-bearing UTXOs are not supported:** this serialization
+    /// omits `outputTokenPrefix` before `scriptCode`, so it is valid only for
+    /// plain (non-token) UTXOs.
     pub fn preimage(&self, input_index: usize, script_code: &[u8], value: u64) -> Result<Vec<u8>> {
         let tx = self.tx;
         let input = tx
@@ -245,25 +280,45 @@ pub fn verify_signature(
 }
 
 /// P2PKH unlocking bytecode: `<signature> <public key>`.
-pub fn p2pkh_unlocking_bytecode(signature: &[u8], public_key: &[u8]) -> Vec<u8> {
-    // Both are under 76 bytes (signature <= 73, key 33 or 65), so each push
-    // is a single length byte.
-    debug_assert!(signature.len() < 0x4c && public_key.len() < 0x4c);
+///
+/// Validates that `signature` is 1..=73 bytes (strictly below `0x4c`) and
+/// `public_key` is 33 (compressed) or 65 (uncompressed) bytes so both are
+/// minimally encoded as single-byte data pushes.
+pub fn p2pkh_unlocking_bytecode(signature: &[u8], public_key: &[u8]) -> Result<Vec<u8>> {
+    if signature.is_empty() || signature.len() > MAX_P2PKH_SIGNATURE_LENGTH {
+        return Err(SighashError::InvalidSignatureLength(signature.len()));
+    }
+    if !matches!(public_key.len(), 33 | 65) {
+        return Err(SighashError::InvalidPublicKeyLength(public_key.len()));
+    }
     let mut out = Vec::with_capacity(2 + signature.len() + public_key.len());
     out.push(signature.len() as u8);
     out.extend_from_slice(signature);
     out.push(public_key.len() as u8);
     out.extend_from_slice(public_key);
-    out
+    Ok(out)
 }
 
-/// Sign every input of `unsigned` (all P2PKH outputs of `key`) and return the
-/// signed transaction.
+/// Sign every input of `unsigned` (all plain-BCH P2PKH outputs of `key`,
+/// without CashTokens) and return the signed transaction.
 ///
-/// Each signature is verified after signing, and the signed size is checked
-/// against the size the fee was computed for, so the result always pays at
-/// least the fee rate [`build_p2pkh_transaction`](crate::tx_builder::build_p2pkh_transaction)
-/// was given.
+/// Each signature is verified against `key`'s public key and the input's
+/// digest before it is used, and the signed size must not exceed
+/// [`UnsignedTransaction::estimated_size`]
+/// ([`SighashError::SignedSizeExceedsEstimate`] otherwise).
+///
+/// If `unsigned` is exactly what
+/// [`build_p2pkh_transaction`](crate::tx_builder::build_p2pkh_transaction)
+/// returned, that size check guarantees the signed transaction pays at least
+/// the fee rate the builder was given. The signer does not know that rate and
+/// does not recompute the fee from the input values and outputs, and the
+/// fields of [`UnsignedTransaction`] are public: after any change to the
+/// outputs, input values, `fee` or `estimated_size`, the guarantee no longer
+/// holds.
+///
+/// Each input's scriptCode is derived from `key`; the signer never sees the
+/// spent outputs' locking bytecode. If `key` does not own a spent output,
+/// signing still succeeds, but the transaction is invalid on chain.
 pub fn sign_p2pkh_transaction(
     unsigned: &UnsignedTransaction,
     key: &PrivateKey,
@@ -292,7 +347,7 @@ pub fn sign_p2pkh_transaction(
         if !verify_signature(&signature, &digest, &public_key) {
             return Err(SighashError::SignatureVerificationFailed { index });
         }
-        input.unlocking_bytecode = p2pkh_unlocking_bytecode(&signature, &public_key_bytes);
+        input.unlocking_bytecode = p2pkh_unlocking_bytecode(&signature, &public_key_bytes)?;
     }
 
     let size = signed.size();
@@ -328,7 +383,8 @@ mod tests {
     }
 
     fn key(hex_key: &str) -> PrivateKey {
-        PrivateKey::from_bytes(hex(hex_key).try_into().unwrap(), true).unwrap()
+        let bytes: [u8; 32] = hex(hex_key).try_into().unwrap();
+        PrivateKey::from_bytes(&bytes, true).unwrap()
     }
 
     /// libauth `privateKeyM0` (compiler-bch.e2e.spec.helper.ts).
@@ -381,7 +437,7 @@ mod tests {
         let (tx, value) = libauth_testing_context();
         let digest = sighash(&tx, 0, &script_code, value).unwrap();
         let signature = sign_digest(&digest, &a);
-        let unlocking = p2pkh_unlocking_bytecode(&signature, &a.public_key_bytes());
+        let unlocking = p2pkh_unlocking_bytecode(&signature, &a.public_key_bytes()).unwrap();
         assert_eq!(to_hex(&unlocking), LIBAUTH_ECDSA_ALL_OUTPUTS_UNLOCK);
 
         // The same, through sign_p2pkh_transaction, as a full signed tx.
@@ -752,5 +808,122 @@ mod tests {
             sighash(&filled, 0, &script, 5000).unwrap(),
             cache.digest(0, &script, 5000).unwrap()
         );
+    }
+
+    #[test]
+    fn p2pkh_unlocking_bytecode_validates_lengths() {
+        let compressed_pk = [0x02u8; 33];
+        let uncompressed_pk = [0x04u8; 65];
+        let sig = [0x30u8; 72];
+
+        let u_comp = p2pkh_unlocking_bytecode(&sig, &compressed_pk).unwrap();
+        assert_eq!(u_comp.len(), 1 + 72 + 1 + 33);
+        assert_eq!(u_comp[0], 72);
+        assert_eq!(u_comp[73], 33);
+
+        let u_uncomp = p2pkh_unlocking_bytecode(&[0x30u8; 73], &uncompressed_pk).unwrap();
+        assert_eq!(u_uncomp.len(), 1 + 73 + 1 + 65);
+        assert_eq!(u_uncomp[0], 73);
+        assert_eq!(u_uncomp[74], 65);
+
+        assert_eq!(
+            p2pkh_unlocking_bytecode(&[], &compressed_pk),
+            Err(SighashError::InvalidSignatureLength(0))
+        );
+        assert_eq!(
+            p2pkh_unlocking_bytecode(&[0u8; 74], &compressed_pk),
+            Err(SighashError::InvalidSignatureLength(74))
+        );
+        assert_eq!(
+            p2pkh_unlocking_bytecode(&[0u8; 76], &compressed_pk),
+            Err(SighashError::InvalidSignatureLength(76))
+        );
+        for bad_pk_len in [0, 32, 34, 64, 66, 76] {
+            assert_eq!(
+                p2pkh_unlocking_bytecode(&sig, &vec![0u8; bad_pk_len]),
+                Err(SighashError::InvalidPublicKeyLength(bad_pk_len))
+            );
+        }
+    }
+
+    #[test]
+    fn multi_input_multi_output_preimage_matches_bip143_layout() {
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![
+                TxInput {
+                    outpoint: OutPoint {
+                        txid: hex(
+                            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                        )
+                        .try_into()
+                        .unwrap(),
+                        vout: 1,
+                    },
+                    unlocking_bytecode: vec![0xaa, 0xbb],
+                    sequence: 0xffff_fffe,
+                },
+                TxInput {
+                    outpoint: OutPoint {
+                        txid: hex(
+                            "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+                        )
+                        .try_into()
+                        .unwrap(),
+                        vout: 2,
+                    },
+                    unlocking_bytecode: vec![],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![
+                TxOutput {
+                    value: 50_000,
+                    locking_bytecode: encode_p2pkh_locking_bytecode(&[0x11; 20]).to_vec(),
+                },
+                TxOutput {
+                    value: 25_000,
+                    locking_bytecode: encode_p2pkh_locking_bytecode(&[0x22; 20]).to_vec(),
+                },
+            ],
+            locktime: 700_000,
+        };
+        let cache = SighashCache::new(&tx);
+
+        // Manually assemble BIP143 hashPrevouts, hashSequence, hashOutputs in
+        // exact wire order (no varint counts).
+        let expected_prevouts = sha256d(&hex(&[
+            "201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201",
+            "01000000",
+            "bfbebdbcbbbab9b8b7b6b5b4b3b2b1b0afaeadacabaaa9a8a7a6a5a4a3a2a1a0",
+            "02000000",
+        ]
+        .concat()));
+        let expected_sequence = sha256d(&hex("feffffffffffffff"));
+        let mut raw_outputs = Vec::new();
+        raw_outputs.extend_from_slice(&tx.outputs[0].encode());
+        raw_outputs.extend_from_slice(&tx.outputs[1].encode());
+        let expected_outputs = sha256d(&raw_outputs);
+
+        assert_eq!(cache.hash_prevouts(), &expected_prevouts);
+        assert_eq!(cache.hash_sequence(), &expected_sequence);
+        assert_eq!(cache.hash_outputs(), &expected_outputs);
+
+        let script = encode_p2pkh_locking_bytecode(&[0x33; 20]);
+        let preimage = cache.preimage(1, &script, 100_000).unwrap();
+        let expected_preimage = [
+            "02000000".to_owned(), // nVersion = 2
+            to_hex(&expected_prevouts),
+            to_hex(&expected_sequence),
+            "bfbebdbcbbbab9b8b7b6b5b4b3b2b1b0afaeadacabaaa9a8a7a6a5a4a3a2a1a002000000".to_owned(),
+            format!("19{}", to_hex(&script)),
+            to_hex(&100_000u64.to_le_bytes()),
+            "ffffffff".to_owned(), // input 1 nSequence
+            to_hex(&expected_outputs),
+            to_hex(&700_000u32.to_le_bytes()), // nLocktime
+            "41000000".to_owned(),             // SIGHASH_ALL | SIGHASH_FORKID
+        ]
+        .concat();
+        assert_eq!(to_hex(&preimage), expected_preimage);
     }
 }

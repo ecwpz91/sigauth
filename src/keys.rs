@@ -1,5 +1,6 @@
 //! Private keys: WIF decoding/encoding, BIP39 mnemonic seeds, and BIP32 HD
-//! derivation (by default along the BCH BIP44 path `m/44'/145'/0'/0/0`).
+//! derivation (including the BCH BIP44 path `m/44'/145'/0'/0/0` as
+//! [`BCH_DERIVATION_PATH`]).
 //!
 //! Ported from [libauth](https://github.com/bitauth/libauth):
 //! - `src/lib/key/wallet-import-format.ts`
@@ -10,18 +11,45 @@
 //! derivation uses the `bip32` crate with its `secp256k1-ffi` backend, and
 //! BIP39 seed derivation uses the `bip39` crate.
 //!
-//! Secret material is zeroized on drop where the types allow it: seeds and
-//! WIF strings are returned as [`Zeroizing`], and [`PrivateKey`] erases its
-//! secret key on drop. `Debug` output never contains secrets.
+//! # Best-effort secret zeroization
+//!
+//! Erasure is **best effort**. What this module does:
+//! - Seeds and WIF strings are returned in [`Zeroizing`]. The payload and
+//!   secret-byte buffers inside [`PrivateKey::to_wif`], and the decoded
+//!   payload inside [`decode_wif`], are also wrapped in [`Zeroizing`].
+//! - [`PrivateKey`] erases its `SecretKey` on drop with
+//!   `SecretKey::non_secure_erase` (a volatile overwrite followed by a
+//!   compiler fence). So does the private `ZeroizingSecretKey` wrapper that
+//!   holds each intermediate BIP32 secret key during derivation.
+//! - `ZeroizingSecretKey::derive_child` zeroizes the tweak byte array that
+//!   `bip32` passes to it.
+//! - `bip39::Mnemonic` is built with its `zeroize` feature, so it is zeroized
+//!   on drop.
+//! - `Debug` output and [`KeyError`] messages never contain secret material.
+//!
+//! What is **not** guaranteed to be erased:
+//! - Scratch data inside `bip32`, including the HMAC-SHA512 outputs of
+//!   `ExtendedPrivateKey::new` (the master secret key and chain code) and of
+//!   its default `derive_tweak` (each child tweak and chain code), `bip32`'s
+//!   own copy of each tweak, the parent secret bytes it hashes for hardened
+//!   derivation, and chain codes (`ExtendedPrivateKey` has no `Drop`).
+//! - The `secp256k1::Scalar` built from the tweak in `derive_child`.
+//! - Scratch data inside `bip39` (the normalized copy of a mnemonic or
+//!   passphrase that was not already NFKD, and PBKDF2's HMAC state) and
+//!   inside `bs58` (encode and decode buffers).
+//! - Transient copies of `Copy` values such as `SecretKey`, `Scalar` and
+//!   `[u8; 32]` that the compiler leaves on the stack or in registers across
+//!   moves and FFI calls, and any copy a caller takes through
+//!   [`PrivateKey::secret_key`].
 
 use std::fmt;
 use std::str::FromStr;
 
-use bip32::{DerivationPath, ExtendedPrivateKey};
+use bip32::{DerivationPath, ExtendedKey, ExtendedPrivateKey, Prefix};
 use ripemd::Ripemd160;
 use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cash_address::{self, Network, P2PKH_LOCKING_BYTECODE_LENGTH};
 
@@ -38,12 +66,50 @@ const WIF_VERSION_TESTNET: u8 = 0xef;
 const WIF_COMPRESSED_FLAG: u8 = 0x01;
 const SECRET_KEY_LENGTH: usize = 32;
 
-/// An extended private key backed by libsecp256k1.
-type XPrv = ExtendedPrivateKey<SecretKey>;
+/// Holds an intermediate BIP32 secret key during derivation and erases it on
+/// drop with `SecretKey::non_secure_erase`. Its `derive_child` also zeroizes
+/// the tweak byte array that `bip32` passes in. The copies `bip32` makes
+/// itself (HMAC outputs, its own tweak copy, chain codes) are not erased; see
+/// the module docs.
+struct ZeroizingSecretKey(SecretKey);
+
+impl Drop for ZeroizingSecretKey {
+    fn drop(&mut self) {
+        self.0.non_secure_erase();
+    }
+}
+
+impl bip32::PrivateKey for ZeroizingSecretKey {
+    type PublicKey = PublicKey;
+
+    fn from_bytes(bytes: &bip32::PrivateKeyBytes) -> bip32::Result<Self> {
+        Ok(Self(SecretKey::from_secret_bytes(*bytes)?))
+    }
+
+    fn to_bytes(&self) -> bip32::PrivateKeyBytes {
+        self.0.to_secret_bytes()
+    }
+
+    fn derive_child(&self, mut bytes: bip32::PrivateKeyBytes) -> bip32::Result<Self> {
+        let scalar = secp256k1::Scalar::from_be_bytes(bytes);
+        bytes.zeroize();
+        let scalar = scalar?;
+        Ok(Self(self.0.add_tweak(&scalar)?))
+    }
+
+    fn public_key(&self) -> Self::PublicKey {
+        PublicKey::from_secret_key(&self.0)
+    }
+}
+
+/// An extended private key backed by libsecp256k1. Its secret key is erased
+/// on drop; its chain code is not.
+type XPrv = ExtendedPrivateKey<ZeroizingSecretKey>;
 
 /// Errors from key decoding and derivation. Messages never include secret
 /// material (WIF strings, mnemonics, seeds or key bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyError {
     /// The WIF string is not valid Base58.
     WifBase58,
@@ -185,14 +251,19 @@ impl PrivateKey {
     }
 
     /// Build a key from 32 big-endian bytes.
-    pub fn from_bytes(bytes: [u8; SECRET_KEY_LENGTH], compressed: bool) -> Result<Self> {
-        let bytes = Zeroizing::new(bytes);
+    ///
+    /// Taking a reference avoids forcing callers holding a [`Zeroizing`]
+    /// buffer to copy it out before calling.
+    pub fn from_bytes(bytes: &[u8; SECRET_KEY_LENGTH], compressed: bool) -> Result<Self> {
         let secret =
             SecretKey::from_secret_bytes(*bytes).map_err(|_| KeyError::InvalidSecretKey)?;
         Ok(Self::new(secret, compressed))
     }
 
     /// The secp256k1 secret key.
+    ///
+    /// Note that [`secp256k1::SecretKey`] is `Copy` and does not erase itself
+    /// on drop; avoid copying it out unnecessarily.
     pub fn secret_key(&self) -> &SecretKey {
         &self.secret
     }
@@ -219,7 +290,12 @@ impl PrivateKey {
 
     /// `HASH160` of the serialized public key (the P2PKH payload).
     pub fn public_key_hash(&self) -> [u8; 20] {
-        hash160(&self.public_key_bytes())
+        let pk = self.public_key();
+        if self.compressed {
+            hash160(&pk.serialize())
+        } else {
+            hash160(&pk.serialize_uncompressed())
+        }
     }
 
     /// The P2PKH locking bytecode paying to this key.
@@ -240,8 +316,9 @@ impl PrivateKey {
     /// Encode as WIF.
     pub fn to_wif(&self, network: WifNetwork) -> Zeroizing<String> {
         let mut payload = Zeroizing::new(Vec::with_capacity(2 + SECRET_KEY_LENGTH));
+        let secret_bytes = Zeroizing::new(self.secret.to_secret_bytes());
         payload.push(network.version_byte());
-        payload.extend_from_slice(&self.secret.to_secret_bytes());
+        payload.extend_from_slice(secret_bytes.as_slice());
         if self.compressed {
             payload.push(WIF_COMPRESSED_FLAG);
         }
@@ -285,10 +362,11 @@ pub fn decode_wif(wif: &str) -> Result<DecodedWif> {
         },
         len => return Err(KeyError::InvalidWifLength(len)),
     };
-    let mut bytes = Zeroizing::new([0u8; SECRET_KEY_LENGTH]);
-    bytes.copy_from_slice(secret);
+    let secret_bytes: &[u8; SECRET_KEY_LENGTH] = secret
+        .try_into()
+        .expect("WIF payload length already validated to 32 bytes");
     Ok(DecodedWif {
-        key: PrivateKey::from_bytes(*bytes, compressed)?,
+        key: PrivateKey::from_bytes(secret_bytes, compressed)?,
         network,
     })
 }
@@ -324,7 +402,7 @@ fn derive_children(mut xprv: XPrv, path: &DerivationPath) -> Result<XPrv> {
 /// BIP32 seed. HD keys are always compressed.
 pub fn derive_from_seed(seed: &[u8], path: &str) -> Result<PrivateKey> {
     let xprv = derive_xprv(seed, path)?;
-    Ok(PrivateKey::new(*xprv.private_key(), true))
+    Ok(PrivateKey::new(xprv.private_key().0, true))
 }
 
 /// Derive the key at [`BCH_DERIVATION_PATH`] from a BIP32 seed.
@@ -338,16 +416,27 @@ pub fn derive_from_mnemonic(mnemonic: &str, passphrase: &str, path: &str) -> Res
     derive_from_seed(seed.as_slice(), path)
 }
 
-/// Derive the private key at absolute `path` from a root (depth 0) `xprv`
-/// string.
+/// Derive the private key at absolute `path` from a root (depth 0) extended
+/// private key (`xprv` or `tprv`).
+///
+/// Enforces strict BIP32 root invariants: the version must be mainnet `xprv`
+/// (`0x0488ade4`) or testnet `tprv` (`0x04358394`), depth must be `0`, parent
+/// fingerprint must be `0x00000000`, and child number must be `0`.
 pub fn derive_from_xprv(xprv: &str, path: &str) -> Result<PrivateKey> {
-    let root = XPrv::from_str(xprv).map_err(|_| KeyError::InvalidExtendedPrivateKey)?;
-    let depth = root.attrs().depth;
-    if depth != 0 {
-        return Err(KeyError::NonRootExtendedKey { depth });
+    let ext = ExtendedKey::from_str(xprv).map_err(|_| KeyError::InvalidExtendedPrivateKey)?;
+    if ext.prefix != Prefix::XPRV && ext.prefix != Prefix::TPRV {
+        return Err(KeyError::InvalidExtendedPrivateKey);
+    }
+    let root = XPrv::try_from(ext).map_err(|_| KeyError::InvalidExtendedPrivateKey)?;
+    let attrs = root.attrs();
+    if attrs.depth != 0 {
+        return Err(KeyError::NonRootExtendedKey { depth: attrs.depth });
+    }
+    if attrs.parent_fingerprint != [0u8; 4] || attrs.child_number.0 != 0 {
+        return Err(KeyError::InvalidExtendedPrivateKey);
     }
     let derived = derive_children(root, &parse_path(path)?)?;
-    Ok(PrivateKey::new(*derived.private_key(), true))
+    Ok(PrivateKey::new(derived.private_key().0, true))
 }
 
 #[cfg(test)]
@@ -416,7 +505,8 @@ mod tests {
     #[test]
     fn wif_vectors() {
         for &(network, compressed, wif, key_hex) in WIF_VECTORS {
-            let key = PrivateKey::from_bytes(hex(key_hex).try_into().unwrap(), compressed).unwrap();
+            let key_bytes: [u8; 32] = hex(key_hex).try_into().unwrap();
+            let key = PrivateKey::from_bytes(&key_bytes, compressed).unwrap();
             assert_eq!(key.to_wif(network).as_str(), wif, "encode {wif}");
             let decoded = decode_wif(wif).unwrap();
             assert_eq!(decoded.network, network, "network {wif}");
@@ -567,7 +657,7 @@ mod tests {
 
             let key = derive_from_seed(&seed, path).unwrap();
             assert!(key.is_compressed());
-            assert_eq!(key.secret_key(), xprv.private_key());
+            assert_eq!(key.secret_key(), &xprv.private_key().0);
             assert_eq!(key.public_key_bytes(), xprv.public_key().to_bytes());
 
             // Decoding the xprv and re-deriving from the root gives the same key.
@@ -619,6 +709,104 @@ mod tests {
         assert_eq!(
             derive_from_seed(&[0; 33], "m"),
             Err(KeyError::InvalidSeedLength(33))
+        );
+    }
+
+    #[test]
+    fn derive_from_xprv_enforces_bip32_vector_5_and_prefix_rules() {
+        // BIP32 invalid vectors #5.0-#5.15 from libauth hd-key.spec.ts.
+        const INVALID_VECTORS: &[(&str, &str)] = &[
+            (
+                "#5.0 pubkey version / prv key mismatch",
+                "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6LBpB85b3D2yc8sfvZU521AAwdZafEz7mnzBBsz4wKY5fTtTQBm",
+            ),
+            (
+                "#5.1 prv missing 0x00 padding",
+                "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGTQQD3dC4H2D5GBj7vWvSQaaBv5cxi9gafk7NF3pnBju6dwKvH",
+            ),
+            (
+                "#5.2 invalid pubkey prefix 04",
+                "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Txnt3siSujt9RCVYsx4qHZGc62TG4McvMGcAUjeuwZdduYEvFn",
+            ),
+            (
+                "#5.3 prv with prefix 04",
+                "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGpWnsj83BHtEy5Zt8CcDr1UiRXuWCmTQLxEK9vbz5gPstX92JQ",
+            ),
+            (
+                "#5.4 invalid pubkey prefix 01",
+                "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6N8ZMMXctdiCjxTNq964yKkwrkBJJwpzZS4HS2fxvyYUA4q2Xe4",
+            ),
+            (
+                "#5.5 prv with prefix 01",
+                "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD9y5gkZ6Eq3Rjuahrv17fEQ3Qen6J",
+            ),
+            (
+                "#5.6 zero depth with non-zero parent fingerprint",
+                "xprv9s2SPatNQ9Vc6GTbVMFPFo7jsaZySyzk7L8n2uqKXJen3KUmvQNTuLh3fhZMBoG3G4ZW1N2kZuHEPY53qmbZzCHshoQnNf4GvELZfqTUrcv",
+            ),
+            (
+                "#5.7 xpub zero depth with non-zero parent fingerprint",
+                "xpub661no6RGEX3uJkY4bNnPcw4URcQTrSibUZ4NqJEw5eBkv7ovTwgiT91XX27VbEXGENhYRCf7hyEbWrR3FewATdCEebj6znwMfQkhRYHRLpJ",
+            ),
+            (
+                "#5.8 zero depth with non-zero child index",
+                "xprv9s21ZrQH4r4TsiLvyLXqM9P7k1K3EYhA1kkD6xuquB5i39AU8KF42acDyL3qsDbU9NmZn6MsGSUYZEsuoePmjzsB3eFKSUEh3Gu1N3cqVUN",
+            ),
+            (
+                "#5.9 xpub zero depth with non-zero child index",
+                "xpub661MyMwAuDcm6CRQ5N4qiHKrJ39Xe1R1NyfouMKTTWcguwVcfrZJaNvhpebzGerh7gucBvzEQWRugZDuDXjNDRmXzSZe4c7mnTK97pTvGS8",
+            ),
+            (
+                "#5.10 unknown extended key version",
+                "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHGMQzT7ayAmfo4z3gY5KfbrZWZ6St24UVf2Qgo6oujFktLHdHY4",
+            ),
+            (
+                "#5.11 unknown extended key version",
+                "DMwo58pR1QLEFihHiXPVykYB6fJmsTeHvyTp7hRThAtCX8CvYzgPcn8XnmdfHPmHJiEDXkTiJTVV9rHEBUem2mwVbbNfvT2MTcAqj3nesx8uBf9",
+            ),
+            (
+                "#5.12 private key 0 not in 1..n-1",
+                "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzF93Y5wvzdUayhgkkFoicQZcP3y52uPPxFnfoLZB21Teqt1VvEHx",
+            ),
+            (
+                "#5.13 private key n not in 1..n-1",
+                "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD5SDKr24z3aiUvKr9bJpdrcLg1y3G",
+            ),
+            (
+                "#5.14 invalid pubkey",
+                "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Q5JXayek4PRsn35jii4veMimro1xefsM58PgBMrvdYre8QyULY",
+            ),
+            (
+                "#5.15 invalid checksum",
+                "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHL",
+            ),
+        ];
+        for &(label, key_str) in INVALID_VECTORS {
+            assert_eq!(
+                derive_from_xprv(key_str, "m"),
+                Err(KeyError::InvalidExtendedPrivateKey),
+                "{label}"
+            );
+        }
+
+        // Non-BCH SLIP-132 prefixes (yprv/zprv) are rejected even when structurally valid.
+        let seed = hex(BIP32_VECTORS[0].0);
+        let root = derive_xprv(&seed, "m").unwrap();
+        for disallowed in [Prefix::YPRV, Prefix::ZPRV, Prefix::XPUB, Prefix::TPUB] {
+            let encoded = root.to_string(disallowed);
+            assert_eq!(
+                derive_from_xprv(encoded.as_str(), "m"),
+                Err(KeyError::InvalidExtendedPrivateKey),
+                "prefix {disallowed}"
+            );
+        }
+
+        // Standard testnet tprv (libauth hd-key.spec.ts) is accepted and matches xprv.
+        let libauth_xprv = "xprv9s21ZrQH143K2JbpEjGU94NcdKSASB7LuXvJCTsxuENcGN1nVG7QjMnBZ6zZNcJaiJogsRaLaYFFjs48qt4Fg7y1GnmrchQt1zFNu6QVnta";
+        let libauth_tprv = "tprv8ZgxMBicQKsPd7qLuJ7yJhzbwSrNfh9MF5qR4tJRPCs63xksUdTAF79dUHADNygu5kLTsXC6jtq4Cibsy6QCVBEboRzAH48vw5zoLkJTuso";
+        assert_eq!(
+            derive_from_xprv(libauth_tprv, BCH_DERIVATION_PATH).unwrap(),
+            derive_from_xprv(libauth_xprv, BCH_DERIVATION_PATH).unwrap()
         );
     }
 
@@ -969,6 +1157,52 @@ mod tests {
             seed_from_mnemonic("abandon about", ""),
             Err(KeyError::InvalidMnemonic(_))
         ));
+    }
+
+    #[test]
+    fn bip39_nfkd_normalizes_non_ascii_passphrases() {
+        // Angstrom sign (U+212B), NFC Latin A with ring above (U+00C5), and
+        // NFD/NFKD A + combining ring above (U+0041 U+030A) all normalize to
+        // the same NFKD form.
+        let expected_aring = "019774cdb6f854dab6a78c8bef5d549e8272174624f2ea98b662c9cdab91940b4a58d9882d275087afaeaa42dae3a28d04d4a1774cbac8fc6e45e9bf8b79168c";
+        for passphrase in ["\u{212b}", "\u{00c5}", "A\u{030a}"] {
+            let seed = seed_from_mnemonic(ABANDON_ABOUT, passphrase).unwrap();
+            assert_eq!(to_hex(seed.as_slice()), expected_aring, "{passphrase:?}");
+        }
+
+        // NFC vs NFD accented characters.
+        let expected_cafe = "af8bbd2566df7b69d926f2b09dfdbd75db6c994a3399b2cc65f928d63e3fd4e61218ee0d15f8c810be4d45e66d47b43c15a5cc753976b1666912377ff7ae9818";
+        assert_eq!(
+            to_hex(
+                seed_from_mnemonic(ABANDON_ABOUT, "caf\u{00e9}")
+                    .unwrap()
+                    .as_slice()
+            ),
+            expected_cafe
+        );
+        assert_eq!(
+            to_hex(
+                seed_from_mnemonic(ABANDON_ABOUT, "cafe\u{0301}")
+                    .unwrap()
+                    .as_slice()
+            ),
+            expected_cafe
+        );
+
+        // Compatibility decomposition (NFKD, not merely NFD): U+FB01 ("ﬁ") == "fi".
+        let expected_fi = "6f8c92074395505f20fb58dee916a71167cca6b574bcfb870fbbd086931f51a7e1d812948405326fbe13783e989776629a0eb5c4e28468991c79a2e4a56f17d8";
+        assert_eq!(
+            to_hex(
+                seed_from_mnemonic(ABANDON_ABOUT, "\u{fb01}")
+                    .unwrap()
+                    .as_slice()
+            ),
+            expected_fi
+        );
+        assert_eq!(
+            to_hex(seed_from_mnemonic(ABANDON_ABOUT, "fi").unwrap().as_slice()),
+            expected_fi
+        );
     }
 
     // --- BCH BIP44 path: m/44'/145'/0'/0/i --------------------------------------

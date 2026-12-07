@@ -13,7 +13,7 @@ exclude = ["CLAUDE.md"]
 
 [dependencies]
 bip32 = { version = "0.6", default-features = false, features = ["secp256k1-ffi", "alloc"] }
-bip39 = { version = "3", features = ["zeroize"] }
+bip39 = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 bs58 = { version = "0.5", features = ["check"] }
 ripemd = "0.2"
 secp256k1 = "0.33"

@@ -17,6 +17,12 @@
 //! network. Elliptic curve and hash operations come from audited crates
 //! (`secp256k1`, `bip32`, `bip39`, `sha2`, `ripemd`).
 //!
+//! # Scope
+//!
+//! `sigauth` covers plain-BCH P2PKH primitives only. CashTokens outputs and
+//! spending CashTokens-bearing UTXOs, P2SH signing templates, and a script VM
+//! are intentionally out of scope.
+//!
 //! # Example
 //!
 //! Derive a key, build a payment from a known UTXO, and sign it:
@@ -80,8 +86,13 @@ pub use keys::{
     BCH_DERIVATION_PATH, DecodedWif, KeyError, PrivateKey, WifNetwork, decode_wif,
     derive_from_mnemonic, derive_from_seed, derive_from_xprv, hash160, seed_from_mnemonic,
 };
-pub use sighash_forkid::{SIGHASH_ALL_FORKID, SighashCache, SighashError, sign_p2pkh_transaction};
+pub use secp256k1;
+pub use sighash_forkid::{
+    SIGHASH_ALL_FORKID, SighashCache, SighashError, p2pkh_unlocking_bytecode, sighash, sign_digest,
+    sign_p2pkh_transaction, verify_signature,
+};
 pub use tx_builder::{
     FeeRates, OutPoint, PublicKeyFormat, Transaction, TxBuildError, TxInput, TxOutput,
     UnsignedTransaction, Utxo, build_p2pkh_transaction,
 };
+pub use zeroize::Zeroizing;

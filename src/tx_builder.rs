@@ -85,6 +85,9 @@ const OP_PUSHDATA1: u8 = 0x4c;
 const OP_PUSHDATA2: u8 = 0x4d;
 const OP_PUSHDATA4: u8 = 0x4e;
 const OP_16: u8 = 0x60;
+/// CashTokens `PREFIX_TOKEN`: nodes parse a locking bytecode field that starts
+/// with this byte as a token prefix (CHIP-2022-02-CashTokens).
+const PREFIX_TOKEN: u8 = 0xef;
 
 // ---------------------------------------------------------------------------
 // CompactUint
@@ -150,12 +153,12 @@ pub struct TxInput {
 }
 
 impl TxInput {
-    /// Serialized size in bytes.
+    /// Serialized size in bytes (saturating).
     pub fn size(&self) -> usize {
         OUTPOINT_SIZE
-            + len_prefix_size(self.unlocking_bytecode.len())
-            + self.unlocking_bytecode.len()
-            + 4
+            .saturating_add(len_prefix_size(self.unlocking_bytecode.len()))
+            .saturating_add(self.unlocking_bytecode.len())
+            .saturating_add(4)
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -172,14 +175,21 @@ impl TxInput {
 pub struct TxOutput {
     /// Value in satoshis.
     pub value: u64,
-    /// The locking bytecode.
+    /// The locking bytecode, serialized verbatim.
+    ///
+    /// Nodes parse a locking bytecode field that starts with `0xef` as a
+    /// CashTokens token prefix. This crate does not encode token prefixes, so
+    /// [`build_p2pkh_transaction`] rejects payment and change bytecode that
+    /// starts with `0xef`.
     pub locking_bytecode: Vec<u8>,
 }
 
 impl TxOutput {
-    /// Serialized size in bytes.
+    /// Serialized size in bytes (saturating).
     pub fn size(&self) -> usize {
-        8 + len_prefix_size(self.locking_bytecode.len()) + self.locking_bytecode.len()
+        8usize
+            .saturating_add(len_prefix_size(self.locking_bytecode.len()))
+            .saturating_add(self.locking_bytecode.len())
     }
 
     /// Serialize (libauth `encodeTransactionOutput`, without token prefix).
@@ -210,13 +220,22 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// Serialized size in bytes.
+    /// Serialized size in bytes (saturating).
     pub fn size(&self) -> usize {
-        4 + len_prefix_size(self.inputs.len())
-            + self.inputs.iter().map(TxInput::size).sum::<usize>()
-            + len_prefix_size(self.outputs.len())
-            + self.outputs.iter().map(TxOutput::size).sum::<usize>()
-            + 4
+        let inputs_size = self
+            .inputs
+            .iter()
+            .fold(0usize, |acc, i| acc.saturating_add(i.size()));
+        let outputs_size = self
+            .outputs
+            .iter()
+            .fold(0usize, |acc, o| acc.saturating_add(o.size()));
+        4usize
+            .saturating_add(len_prefix_size(self.inputs.len()))
+            .saturating_add(inputs_size)
+            .saturating_add(len_prefix_size(self.outputs.len()))
+            .saturating_add(outputs_size)
+            .saturating_add(4)
     }
 
     /// Serialize (libauth `encodeTransactionCommon`).
@@ -335,13 +354,10 @@ fn is_push_only(bytecode: &[u8]) -> bool {
 }
 
 /// Minimum value for an output of `output_size` serialized bytes not to be
-/// dust (libauth `getDustThresholdForLength`).
+/// dust (libauth `getDustThresholdForLength`), saturating on overflow.
 pub const fn dust_threshold_for_size(output_size: usize, dust_relay_fee_sats_per_kb: u64) -> u64 {
-    DUST_FEE_MULTIPLE
-        * minimum_fee(
-            (output_size + DUST_P2PKH_INPUT_SIZE) as u64,
-            dust_relay_fee_sats_per_kb,
-        )
+    let total_size = (output_size as u64).saturating_add(DUST_P2PKH_INPUT_SIZE as u64);
+    DUST_FEE_MULTIPLE.saturating_mul(minimum_fee(total_size, dust_relay_fee_sats_per_kb))
 }
 
 /// Minimum value for `output` not to be dust at the standard relay fee
@@ -394,21 +410,31 @@ impl PublicKeyFormat {
 }
 
 /// Upper bound on the size of a transaction spending `input_count` P2PKH
-/// inputs to `outputs`, once signed. Signed transactions are never larger, so
-/// a fee computed from this pays at least the fee rate it was computed at.
+/// inputs to `outputs`, once signed (saturating). Signed transactions are
+/// never larger, so a fee computed from this pays at least the fee rate it
+/// was computed at.
 pub fn estimate_p2pkh_transaction_size(
     input_count: usize,
     outputs: &[TxOutput],
     key_format: PublicKeyFormat,
 ) -> usize {
-    4 + len_prefix_size(input_count)
-        + input_count * key_format.p2pkh_input_size()
-        + len_prefix_size(outputs.len())
-        + outputs.iter().map(TxOutput::size).sum::<usize>()
-        + 4
+    let outputs_size = outputs
+        .iter()
+        .fold(0usize, |acc, o| acc.saturating_add(o.size()));
+    4usize
+        .saturating_add(len_prefix_size(input_count))
+        .saturating_add(input_count.saturating_mul(key_format.p2pkh_input_size()))
+        .saturating_add(len_prefix_size(outputs.len()))
+        .saturating_add(outputs_size)
+        .saturating_add(4)
 }
 
-/// An unspent P2PKH output owned by the signing key.
+/// An unspent plain-BCH P2PKH output owned by the signing key.
+///
+/// CashTokens-bearing UTXOs are **not** supported: this crate does not encode
+/// CashTokens output prefixes or the BIP143 `outputTokenPrefix` signing
+/// component. Do not pass UTXOs that hold CashTokens to
+/// [`build_p2pkh_transaction`] or signing helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Utxo {
     /// Where the output is.
@@ -418,6 +444,11 @@ pub struct Utxo {
 }
 
 /// An unsigned transaction and the values needed to sign and report it.
+///
+/// The fields are public so callers can inspect them. The fee-rate guarantee
+/// of [`sign_p2pkh_transaction`](crate::sighash_forkid::sign_p2pkh_transaction)
+/// holds only for a value left exactly as [`build_p2pkh_transaction`]
+/// returned it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsignedTransaction {
     /// The transaction, with empty unlocking bytecode.
@@ -434,6 +465,7 @@ pub struct UnsignedTransaction {
 
 /// Errors from [`build_p2pkh_transaction`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxBuildError {
     /// No UTXOs were provided.
     NoInputs,
@@ -442,6 +474,17 @@ pub enum TxBuildError {
     NoOutputs,
     /// The same outpoint was provided twice.
     DuplicateInput(OutPoint),
+    /// The change locking bytecode is empty, push-only, provably unspendable
+    /// (starts with `OP_RETURN`), or starts with `0xef`, the CashTokens token
+    /// prefix byte.
+    InvalidChangeLockingBytecode,
+    /// A payment's locking bytecode starts with `0xef`, the CashTokens token
+    /// prefix byte. Nodes would parse it as a token prefix, and this crate does
+    /// not support CashTokens outputs.
+    TokenPrefixedPayment {
+        /// Index into the payments.
+        index: usize,
+    },
     /// A payment output is below its dust threshold.
     DustOutput {
         /// Index into the payments.
@@ -469,6 +512,13 @@ impl fmt::Display for TxBuildError {
             NoInputs => f.write_str("Transaction has no inputs."),
             NoOutputs => f.write_str("Transaction has no outputs."),
             DuplicateInput(o) => write!(f, "Duplicate input: {}:{}.", to_hex(&o.txid), o.vout),
+            InvalidChangeLockingBytecode => f.write_str(
+                "Change locking bytecode must be non-empty, spendable (not OP_RETURN), not push-only, and must not start with the CashTokens prefix byte 0xef.",
+            ),
+            TokenPrefixedPayment { index } => write!(
+                f,
+                "Payment {index} locking bytecode starts with the CashTokens prefix byte 0xef; CashTokens outputs are not supported."
+            ),
             DustOutput {
                 index,
                 value,
@@ -499,14 +549,22 @@ fn checked_sum(values: impl IntoIterator<Item = u64>) -> Result<u64, TxBuildErro
         .ok_or(TxBuildError::ValueOutOfRange)
 }
 
-/// Build an unsigned transaction spending every `utxo` (all P2PKH, owned by a
-/// key serialized as `key_format`) to `payments`, paying
-/// `fee_rates.fee_sats_per_byte` on the upper-bound signed size.
+/// Build an unsigned transaction spending every `utxo` (all plain-BCH P2PKH
+/// outputs without CashTokens, owned by a key serialized as `key_format`) to
+/// `payments`, paying `fee_rates.fee_sats_per_byte` on the upper-bound signed
+/// size.
 ///
+/// - `change_locking_bytecode` must be non-empty, must not start with
+///   `OP_RETURN` or with `0xef` (the CashTokens token prefix byte), and must
+///   not be push-only. It is not otherwise validated: the caller is
+///   responsible for passing a spendable script it controls.
+/// - No payment's locking bytecode may start with `0xef`.
 /// - Every payment must meet its dust threshold at
 ///   `fee_rates.dust_relay_fee_sats_per_kb`.
-/// - Change goes to `change_locking_bytecode` if, after paying for its own 34
-///   bytes, it is not dust; otherwise it is left to the fee.
+/// - Change goes to `change_locking_bytecode` only if `available` covers
+///   `payments` plus the fee for the transaction with change and the remaining
+///   change is positive and at least its dust threshold; otherwise it is left
+///   to the fee.
 /// - Inputs keep their order; outputs are the payments, then any change.
 /// - Version 2, locktime 0, final sequence numbers.
 pub fn build_p2pkh_transaction(
@@ -523,6 +581,13 @@ pub fn build_p2pkh_transaction(
     if utxos.is_empty() {
         return Err(TxBuildError::NoInputs);
     }
+    if change_locking_bytecode.is_empty()
+        || change_locking_bytecode[0] == OP_RETURN
+        || change_locking_bytecode[0] == PREFIX_TOKEN
+        || is_push_only(change_locking_bytecode)
+    {
+        return Err(TxBuildError::InvalidChangeLockingBytecode);
+    }
     let mut seen = HashSet::with_capacity(utxos.len());
     for utxo in utxos {
         if !seen.insert(utxo.outpoint) {
@@ -530,6 +595,9 @@ pub fn build_p2pkh_transaction(
         }
     }
     for (index, payment) in payments.iter().enumerate() {
+        if payment.locking_bytecode.first() == Some(&PREFIX_TOKEN) {
+            return Err(TxBuildError::TokenPrefixedPayment { index });
+        }
         let threshold = dust_threshold_with_relay_fee(payment, dust_relay_fee_sats_per_kb);
         if payment.value < threshold {
             return Err(TxBuildError::DustOutput {
@@ -559,18 +627,24 @@ pub fn build_p2pkh_transaction(
     };
     outputs.push(change_output);
     let size_with_change = estimate_p2pkh_transaction_size(utxos.len(), &outputs, key_format);
-    let change_value = available
-        .saturating_sub(paying.saturating_add(fee_for_size(size_with_change, fee_sats_per_byte)));
     let change_threshold =
         dust_threshold_with_relay_fee(&outputs[outputs.len() - 1], dust_relay_fee_sats_per_kb);
+    let required_with_change =
+        paying.checked_add(fee_for_size(size_with_change, fee_sats_per_byte));
 
-    let (change_index, estimated_size) = if change_value >= change_threshold {
-        let index = outputs.len() - 1;
-        outputs[index].value = change_value;
-        (Some(index), size_with_change)
-    } else {
-        outputs.pop();
-        (None, size_without_change)
+    let (change_index, estimated_size) = match required_with_change
+        .and_then(|req| available.checked_sub(req))
+        .filter(|&val| val > 0 && val >= change_threshold)
+    {
+        Some(change_value) => {
+            let index = outputs.len() - 1;
+            outputs[index].value = change_value;
+            (Some(index), size_with_change)
+        }
+        None => {
+            outputs.pop();
+            (None, size_without_change)
+        }
     };
     if outputs.is_empty() {
         return Err(TxBuildError::NoOutputs);
@@ -1214,5 +1288,141 @@ mod tests {
         let mut signed = built.transaction.clone();
         fill_max_unlocking(&mut signed, PublicKeyFormat::Compressed);
         assert_eq!(built.fee, fee_for_size(signed.size(), 1));
+    }
+
+    #[test]
+    fn build_rejects_invalid_change_locking_bytecode() {
+        let c = PublicKeyFormat::Compressed;
+        let payments = [TxOutput {
+            value: 10_000,
+            locking_bytecode: p2pkh(1),
+        }];
+        // Test both exact-spend (where change_value would underflow) and surplus.
+        for available in [10_192u64, 50_000] {
+            for bad_change in [
+                hex(""),                           // empty (anyone-can-spend)
+                hex("6a"),                         // bare OP_RETURN
+                hex("6a0b68656c6c6f20776f726c64"), // push-only OP_RETURN
+                hex("6a76"),                       // OP_RETURN + non-push
+                hex("00"),                         // push-only OP_0
+                hex("51"),                         // push-only OP_1 (anyone-can-spend)
+                hex("01ff"),                       // push-only data
+            ] {
+                assert_eq!(
+                    build_p2pkh_transaction(
+                        &[utxo(1, 0, available)],
+                        &payments,
+                        &bad_change,
+                        c,
+                        FeeRates::STANDARD,
+                    ),
+                    Err(TxBuildError::InvalidChangeLockingBytecode),
+                    "available={available}, change={bad_change:x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_rejects_cashtokens_prefix_byte() {
+        let c = PublicKeyFormat::Compressed;
+        let payment = |value, locking_bytecode| TxOutput {
+            value,
+            locking_bytecode,
+        };
+        let token_prefixed = [&[PREFIX_TOKEN][..], &p2pkh(0xcc)[..]].concat();
+
+        // Change: a bare prefix byte, and P2PKH behind a prefix byte.
+        for bad_change in [vec![PREFIX_TOKEN], token_prefixed.clone()] {
+            for available in [10_192u64, 50_000] {
+                assert_eq!(
+                    build_p2pkh_transaction(
+                        &[utxo(1, 0, available)],
+                        &[payment(10_000, p2pkh(1))],
+                        &bad_change,
+                        c,
+                        FeeRates::STANDARD,
+                    ),
+                    Err(TxBuildError::InvalidChangeLockingBytecode),
+                    "available={available}, change={bad_change:x?}"
+                );
+            }
+        }
+
+        // Payments: reported by index, and before the dust check.
+        let err = build_p2pkh_transaction(
+            &[utxo(1, 0, 50_000)],
+            &[payment(10_000, p2pkh(1)), payment(10_000, token_prefixed)],
+            &p2pkh(0xcc),
+            c,
+            FeeRates::STANDARD,
+        )
+        .unwrap_err();
+        assert_eq!(err, TxBuildError::TokenPrefixedPayment { index: 1 });
+        assert_eq!(
+            err.to_string(),
+            "Payment 1 locking bytecode starts with the CashTokens prefix byte 0xef; CashTokens outputs are not supported."
+        );
+        assert_eq!(
+            build_p2pkh_transaction(
+                &[utxo(1, 0, 50_000)],
+                &[payment(0, vec![PREFIX_TOKEN])],
+                &p2pkh(0xcc),
+                c,
+                FeeRates::STANDARD,
+            ),
+            Err(TxBuildError::TokenPrefixedPayment { index: 0 })
+        );
+
+        // 0xef anywhere but the first byte is ordinary data.
+        let built = build_p2pkh_transaction(
+            &[utxo(1, 0, 50_000)],
+            &[payment(10_000, p2pkh(PREFIX_TOKEN))],
+            &p2pkh(PREFIX_TOKEN),
+            c,
+            FeeRates::STANDARD,
+        )
+        .unwrap();
+        assert_eq!(built.change_index, Some(1));
+    }
+
+    #[test]
+    fn build_zero_fee_exact_spend_omits_zero_change() {
+        let payments = [TxOutput {
+            value: 10_000,
+            locking_bytecode: p2pkh(1),
+        }];
+        let rates = FeeRates {
+            fee_sats_per_byte: 0,
+            dust_relay_fee_sats_per_kb: 0,
+        };
+        let built = build_p2pkh_transaction(
+            &[utxo(1, 0, 10_000)],
+            &payments,
+            &p2pkh(0xcc),
+            PublicKeyFormat::Compressed,
+            rates,
+        )
+        .unwrap();
+        assert_eq!(built.change_index, None);
+        assert_eq!(built.transaction.outputs.len(), 1);
+        assert_eq!(built.fee, 0);
+    }
+
+    #[test]
+    fn size_and_dust_helpers_saturate_instead_of_overflowing() {
+        assert_eq!(
+            estimate_p2pkh_transaction_size(usize::MAX, &[], PublicKeyFormat::Compressed),
+            usize::MAX
+        );
+        assert_eq!(
+            estimate_p2pkh_transaction_size(usize::MAX, &[], PublicKeyFormat::Uncompressed),
+            usize::MAX
+        );
+        assert!(dust_threshold_for_size(usize::MAX, DUST_RELAY_FEE_SATS_PER_KB) > 0);
+        assert_eq!(
+            dust_threshold_for_size(usize::MAX, u64::MAX),
+            u64::MAX / 1000 * 3
+        );
     }
 }

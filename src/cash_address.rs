@@ -136,6 +136,7 @@ impl CashAddressType {
 
 /// Why 5-bit words could not be converted back to bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PaddingError {
     /// 5 or more bits were left over: an entire extra word of padding.
     HasDisallowedPadding,
@@ -161,6 +162,7 @@ impl fmt::Display for PaddingError {
 /// Where libauth has an equivalent error, `Display` produces libauth's exact
 /// message.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CashAddressError {
     /// The prefix is empty or contains characters other than ASCII lower-case
     /// letters and digits.
@@ -640,6 +642,10 @@ pub fn p2pkh_locking_bytecode_to_cash_address(
 }
 
 /// P2PKH locking bytecode decoded from a CashAddress.
+///
+/// Note that `token_support: true` (`z...`) only reflects the CashAddress type
+/// bit; CashTokens output prefixes and spending token-bearing UTXOs are not
+/// supported by [`crate::tx_builder`] or [`crate::sighash_forkid`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P2pkhLockingBytecode {
     /// The network the address belongs to.
