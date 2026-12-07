@@ -73,6 +73,18 @@ signature libauth produced.
 Building needs a C compiler, because `secp256k1` compiles libsecp256k1.
 The minimum supported Rust version is 1.85.
 
+## Credits
+
+`sigauth` is a Rust port of parts of
+[libauth](https://github.com/bitauth/libauth) by Jason Dreyzehner, used under
+the MIT license. The module docs name the libauth source files each module
+was ported from.
+
+The test vectors come from libauth's test suite. That suite in turn draws on
+the CashAddr specification, the BIP32 and BIP39 specifications, and Trezor's
+[python-mnemonic](https://github.com/trezor/python-mnemonic) BIP39 vectors.
+
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The license file also includes libauth's copyright and
+license notice, which covers the ported portions.

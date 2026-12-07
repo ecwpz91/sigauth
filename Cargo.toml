@@ -9,6 +9,7 @@ readme = "README.md"
 repository = "https://github.com/ecwpz91/sigauth"
 keywords = ["bitcoin-cash", "bch", "cashaddr", "bip143", "secp256k1"]
 categories = ["cryptography::cryptocurrencies", "encoding"]
+exclude = ["CLAUDE.md"]
 
 [dependencies]
 bip32 = { version = "0.6", default-features = false, features = ["secp256k1-ffi", "alloc"] }
